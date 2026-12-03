@@ -1,15 +1,25 @@
 {
   "manifest_version": 3,
   "name": "Piper Local TTS Controller",
-  "version": "0.0.1",
-  "description": "Sends selected text to a local Piper TTS server or stops playback.",
+  "version": "0.2.0",
+  "description": "Sends selected text to a local Piper TTS server, selects voice models, or stops playback.",
   "permissions": [
-    "contextMenus"
+    "contextMenus",
+    "activeTab",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1:5050/*"
   ],
   "background": {
     "service_worker": "background.js"
+  },
+  "commands": {
+    "read-selection": {
+      "suggested_key": {
+        "default": "Alt+R"
+      },
+      "description": "Read selected text"
+    }
   }
 }

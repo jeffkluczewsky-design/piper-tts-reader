@@ -1,7 +1,26 @@
+# Python
 __pycache__/
 *.py[cod]
-*.wav
+*$py.class
+*.egg-info/
+.venv/
 venv/
 .env
-/piper/
-/voices/
+
+# Piper binaries & downloaded voice models (do not commit large binaries/models)
+piper/
+voices/*.onnx
+voices/*.onnx.json
+*.onnx
+*.onnx.json
+
+# Temporary audio & runtime files
+*.wav
+*.tmp
+piper_tts_buffer/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

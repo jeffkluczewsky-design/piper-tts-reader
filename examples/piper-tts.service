@@ -1,19 +1,22 @@
 [Unit]
-Description=Local Piper TTS HTTP Server
-After=sound.target
+Description=Local Piper TTS HTTP Server (v2)
+After=default.target sound.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/yoga/piper
-Environment=PYTHONUNBUFFERED=1
-Environment=PIPER_BASE_DIR=/home/yoga/piper
-Environment=PIPER_MODEL_PATH=/home/yoga/piper/voices/pl_PL-jarvis_wg_glos-medium.onnx
-Environment=PIPER_BIN=/home/yoga/piper/piper/piper
+WorkingDirectory=%h/piper
+Environment=PIPER_BASE_DIR=%h/piper
+Environment=PIPER_BIN=%h/piper/piper/piper
+Environment=PIPER_VOICES_DIR=%h/piper/voices
+Environment=PIPER_HOST=127.0.0.1
+Environment=PIPER_PORT=5050
 Environment=PIPER_MIN_CHUNK_CHARS=380
 Environment=PIPER_MAX_CHUNK_CHARS=480
-ExecStart=/usr/bin/python3 /home/yoga/piper/piper_reader.py
+Environment=PIPER_TIMEOUT_SEC=60
+Environment=APLAY_TIMEOUT_SEC=120
+ExecStart=/usr/bin/python3 %h/piper/piper_reader.py
 Restart=on-failure
-RestartSec=3
+RestartSec=2
 
 [Install]
 WantedBy=default.target

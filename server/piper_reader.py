@@ -1,119 +1,132 @@
-import glob
 import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import tempfile
 import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-BASE_DIR = os.environ.get("PIPER_BASE_DIR", "/home/yoga/piper")
-MODEL_PATH = os.environ.get(
-    "PIPER_MODEL_PATH",
-    os.path.join(BASE_DIR, "voices", "pl_PL-jarvis_wg_glos-medium.onnx"),
+DEFAULT_BASE_DIR = Path(
+    os.environ.get("PIPER_BASE_DIR", "~/piper")
+).expanduser()
+
+PIPER_BIN = os.environ.get(
+    "PIPER_BIN", str(DEFAULT_BASE_DIR / "piper" / "piper")
 )
-PIPER_BIN = os.environ.get("PIPER_BIN", os.path.join(BASE_DIR, "piper", "piper"))
-TEMP_DIR = os.environ.get("PIPER_TEMP_DIR", tempfile.gettempdir())
+VOICES_DIR = Path(
+    os.environ.get("PIPER_VOICES_DIR", str(DEFAULT_BASE_DIR / "voices"))
+).expanduser()
+TEMP_DIR = os.environ.get(
+    "PIPER_TEMP_DIR", str(Path(tempfile.gettempdir()) / "piper_tts_buffer")
+)
 
 HOST = os.environ.get("PIPER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PIPER_PORT", "5050"))
+PIPER_TIMEOUT_SEC = float(os.environ.get("PIPER_TIMEOUT_SEC", "60"))
+APLAY_TIMEOUT_SEC = float(os.environ.get("APLAY_TIMEOUT_SEC", "120"))
 
-MAX_BODY_BYTES = int(os.environ.get("PIPER_MAX_BODY_BYTES", str(512 * 1024)))
-MAX_TEXT_CHARS = int(os.environ.get("PIPER_MAX_TEXT_CHARS", "40000"))
 MIN_CHUNK_CHARS = int(os.environ.get("PIPER_MIN_CHUNK_CHARS", "380"))
 MAX_CHUNK_CHARS = int(os.environ.get("PIPER_MAX_CHUNK_CHARS", "480"))
-MAX_CHUNKS_PER_REQUEST = int(os.environ.get("PIPER_MAX_CHUNKS_PER_REQUEST", "200"))
-LOG_TEXT_PREVIEW = os.environ.get("PIPER_LOG_TEXT_PREVIEW", "0") == "1"
-DEBUG_MODE = os.environ.get("PIPER_DEBUG", "0") == "1"
+MAX_CHUNKS_PER_REQUEST = int(os.environ.get("PIPER_MAX_CHUNKS_PER_REQUEST", "400"))
 
-PIPER_TIMEOUT_SEC = int(os.environ.get("PIPER_TIMEOUT_SEC", "30"))
-APLAY_TIMEOUT_SEC = int(os.environ.get("APLAY_TIMEOUT_SEC", "60"))
+text_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+ready_audio_queue: queue.Queue[tuple[str, str, str] | None] = queue.Queue(maxsize=1)
 
-AUTH_TOKEN = os.environ.get("PIPER_AUTH_TOKEN", "").strip()
-
-speech_queue: queue.Queue[str] = queue.Queue()
 state_lock = threading.Lock()
-active_processes: list[subprocess.Popen] = []
-stop_requested = False
+active_procs: set[subprocess.Popen] = set()
+active_default_model: str | None = None
+generation_id = 0
+shutdown_event = threading.Event()
 
 
-def dbg(msg: str) -> None:
-    if DEBUG_MODE:
-        print(f"[DEBUG] {msg}", flush=True)
-
-
-def _register_process(proc: subprocess.Popen) -> None:
-    with state_lock:
-        active_processes.append(proc)
-    dbg(f"Registered process PID={proc.pid} (active: {len(active_processes)})")
-
-
-def _unregister_process(proc: subprocess.Popen) -> None:
-    with state_lock:
-        if proc in active_processes:
-            active_processes.remove(proc)
-    dbg(f"Unregistered process PID={proc.pid} (active: {len(active_processes)})")
-
-
-def _kill_process(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        dbg(f"_kill_process: PID={proc.pid} already exited (rc={proc.returncode})")
-        return
-    try:
-        dbg(f"_kill_process: sending kill() to PID={proc.pid}")
-        proc.kill()
-    except ProcessLookupError:
-        dbg(f"_kill_process: ProcessLookupError for PID={proc.pid}")
-    except Exception as exc:
-        dbg(f"_kill_process: proc.kill() error for PID={proc.pid}: {exc}")
-
-
-def cleanup_temp_wavs() -> None:
-    if not os.path.isdir(TEMP_DIR):
-        return
-    pattern = os.path.join(TEMP_DIR, "piper_chunk_*.wav")
-    for path in glob.glob(pattern):
-        try:
-            os.remove(path)
-            dbg(f"Removed stale temporary file: {path}")
-        except OSError as exc:
-            dbg(f"Failed to remove {path}: {exc}")
-
-
-def stop_speaking() -> None:
-    global stop_requested
-
-    with state_lock:
-        stop_requested = True
-        procs_to_kill = list(active_processes)
-        active_processes.clear()
-
-    removed_from_queue = 0
-    while not speech_queue.empty():
-        try:
-            speech_queue.get_nowait()
-            speech_queue.task_done()
-            removed_from_queue += 1
-        except queue.Empty:
-            break
-
-    for proc in procs_to_kill:
-        _kill_process(proc)
-
-    cleanup_temp_wavs()
-    print(
-        f"[INFO] Received STOP: cleared queue ({removed_from_queue}) and terminated processes ({len(procs_to_kill)}).",
-        flush=True,
+def discover_models(voices_dir: Path = VOICES_DIR) -> list[Path]:
+    """Returns sorted .onnx voice models available in voices_dir."""
+    if not voices_dir.is_dir():
+        return []
+    return sorted(
+        p for p in voices_dir.iterdir()
+        if p.is_file() and p.suffix == ".onnx"
     )
 
 
-def sanitize_text(raw_text: str) -> str:
-    cleaned = "".join(ch for ch in raw_text if ch == "\n" or ch == "\t" or ord(ch) >= 32)
-    cleaned = re.sub(r"[ \t]+", " ", cleaned)
-    cleaned = re.sub(r"\n{2,}", "\n", cleaned)
-    return cleaned.strip()
+def _match_model_in_list(requested_model: str, models: list[Path]) -> Path | None:
+    cleaned = requested_model.strip()
+    if not cleaned:
+        return None
+
+    base_name = Path(cleaned).name
+    candidates = {base_name}
+    if not base_name.endswith(".onnx"):
+        candidates.add(f"{base_name}.onnx")
+
+    for model_path in models:
+        if model_path.name in candidates:
+            return model_path
+
+    explicit = Path(cleaned).expanduser()
+    if explicit.is_file() and explicit.suffix == ".onnx":
+        return explicit
+
+    return None
+
+
+def resolve_model(
+    requested_model: str | None = None,
+    set_as_default: bool = False,
+) -> str | None:
+    global active_default_model
+
+    models = discover_models(VOICES_DIR)
+
+    with state_lock:
+        if requested_model:
+            matched = _match_model_in_list(requested_model, models)
+            if not matched:
+                return None
+            resolved_str = str(matched)
+            if set_as_default or active_default_model is None:
+                active_default_model = resolved_str
+            return resolved_str
+
+        if active_default_model and os.path.isfile(active_default_model):
+            return active_default_model
+
+        env_model = os.environ.get("PIPER_MODEL_PATH", "").strip()
+        if env_model and "REPLACE_ME" not in env_model:
+            env_path = Path(env_model).expanduser()
+            if env_path.is_file() and env_path.suffix == ".onnx":
+                active_default_model = str(env_path)
+                return active_default_model
+
+        if models:
+            active_default_model = str(models[0])
+            return active_default_model
+
+        return None
+
+
+def get_models_payload() -> dict:
+    models = discover_models(VOICES_DIR)
+    current = resolve_model(requested_model=None, set_as_default=False)
+    return {
+        "voices_dir": str(VOICES_DIR),
+        "count": len(models),
+        "default_model": Path(current).name if current else None,
+        "models": [
+            {
+                "id": p.stem,
+                "filename": p.name,
+                "path": str(p),
+                "has_config": Path(f"{p}.json").is_file(),
+                "is_default": (str(p) == current),
+            }
+            for p in models
+        ],
+    }
 
 
 def _split_long_unit(unit: str, max_chars: int) -> list[str]:
@@ -122,28 +135,26 @@ def _split_long_unit(unit: str, max_chars: int) -> list[str]:
         return []
 
     parts: list[str] = []
-    buf = ""
-
+    current = ""
     for word in words:
         if len(word) > max_chars:
-            if buf:
-                parts.append(buf)
-                buf = ""
+            if current:
+                parts.append(current)
+                current = ""
             for i in range(0, len(word), max_chars):
                 parts.append(word[i : i + max_chars])
             continue
 
-        candidate = f"{buf} {word}".strip() if buf else word
+        candidate = f"{current} {word}".strip() if current else word
         if len(candidate) <= max_chars:
-            buf = candidate
+            current = candidate
         else:
-            if buf:
-                parts.append(buf)
-            buf = word
+            if current:
+                parts.append(current)
+            current = word
 
-    if buf:
-        parts.append(buf)
-
+    if current:
+        parts.append(current)
     return parts
 
 
@@ -153,10 +164,14 @@ def split_into_chunks(
     max_chunk_chars: int = MAX_CHUNK_CHARS,
     max_chunks: int = MAX_CHUNKS_PER_REQUEST,
 ) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+
     effective_max = max(40, max_chunk_chars)
     effective_min = max(1, min(min_chunk_chars, effective_max))
 
-    raw_units = re.split(r"\n+", text)
+    raw_units = re.split(r"(?<=[.!?;:…])\s+|\n+", cleaned)
     atomic_units: list[str] = []
 
     for raw in raw_units:
@@ -179,291 +194,341 @@ def split_into_chunks(
             current = unit
             continue
 
-        combined = f"{current} {unit}"
-        if len(combined) <= effective_max:
-            current = combined
+        candidate = f"{current} {unit}"
+        if len(candidate) <= effective_max:
+            current = candidate
         else:
-            chunks.append(current)
-            if len(chunks) >= max_chunks:
-                current = ""
-                break
-            current = unit
-
-        if len(current) >= effective_min:
-            chunks.append(current)
-            current = ""
+            if len(current) >= effective_min or len(unit) > effective_max:
+                chunks.append(current)
+                current = unit
+            else:
+                chunks.append(current)
+                current = unit
 
     if current and len(chunks) < max_chunks:
         chunks.append(current)
 
-    dbg(f"split_into_chunks: input={len(text)} chars -> {len(chunks)} chunk(s)")
     return chunks
+
+
+def _cleanup_file(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _register_proc(proc: subprocess.Popen) -> None:
+    with state_lock:
+        active_procs.add(proc)
+
+
+def _unregister_proc(proc: subprocess.Popen) -> None:
+    with state_lock:
+        active_procs.discard(proc)
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            return
+
+    try:
+        proc.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def _run_cancellable(
     cmd: list[str],
+    expected_gen: int,
     input_bytes: bytes | None = None,
-    timeout_sec: int = 30,
+    timeout_sec: float = 60.0,
 ) -> bool:
     with state_lock:
-        if stop_requested:
-            dbg("_run_cancellable: aborted before start (stop_requested=True)")
+        if generation_id != expected_gen or shutdown_event.is_set():
             return False
 
-    dbg(
-        f"Starting Popen: bin={cmd[0]}, args={cmd[1:]}, "
-        f"input_bytes={len(input_bytes) if input_bytes is not None else 0}, timeout={timeout_sec}s"
-    )
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
     )
-    _register_process(proc)
+    _register_proc(proc)
 
-    start_ts = time.monotonic()
     try:
-        if input_bytes is not None:
-            proc.communicate(input=input_bytes, timeout=timeout_sec)
-        else:
-            proc.communicate(timeout=timeout_sec)
-        elapsed = time.monotonic() - start_ts
-        dbg(f"communicate() finished for PID={proc.pid} in {elapsed:.2f}s, rc={proc.returncode}")
+        _, stderr_data = proc.communicate(input=input_bytes, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - start_ts
-        print(
-            f"[WARN] Timeout ({timeout_sec}s, elapsed {elapsed:.2f}s) for command: {cmd[0]} (PID={proc.pid})",
-            flush=True,
-        )
-        _kill_process(proc)
+        print(f"[WARN] Timeout ({timeout_sec}s) for command: {cmd[0]}", flush=True)
+        _terminate_process(proc)
         try:
             proc.communicate(timeout=2)
-        except Exception as exc:
-            dbg(f"Error reaping process after kill for PID={proc.pid}: {exc}")
+        except Exception:
+            pass
         return False
     finally:
-        _unregister_process(proc)
+        _unregister_proc(proc)
 
     with state_lock:
-        if stop_requested:
-            dbg(f"_run_cancellable: stop_requested=True after PID={proc.pid} finished")
+        if generation_id != expected_gen or shutdown_event.is_set():
             return False
 
     if proc.returncode != 0:
-        print(f"[WARN] {cmd[0]} exited with code {proc.returncode}.", flush=True)
+        err_msg = (stderr_data or b"").decode("utf-8", errors="replace").strip()
+        print(f"[WARN] {cmd[0]} exited with code {proc.returncode}. stderr: {err_msg[:300]}", flush=True)
         return False
 
     return True
 
 
-def speak_chunk(text_chunk: str) -> None:
-    with state_lock:
-        if stop_requested:
-            dbg("speak_chunk: skipped (stop_requested=True)")
-            return
-
+def _synthesize_to_wav(text_chunk: str, model_path: str, expected_gen: int) -> str | None:
     os.makedirs(TEMP_DIR, exist_ok=True)
     tmp_file = tempfile.NamedTemporaryFile(
-        prefix="piper_chunk_",
+        prefix="piper_buf_",
         suffix=".wav",
         dir=TEMP_DIR,
         delete=False,
     )
     wav_path = tmp_file.name
     tmp_file.close()
-    dbg(f"Created temporary file: {wav_path}")
 
-    try:
-        piper_cmd = [PIPER_BIN, "--model", MODEL_PATH, "--output_file", wav_path]
-        payload = text_chunk.encode("utf-8") + b"\n"
-        dbg(f"Invoking Piper for chunk ({len(text_chunk)} chars) -> {wav_path}")
-        ok = _run_cancellable(piper_cmd, input_bytes=payload, timeout_sec=PIPER_TIMEOUT_SEC)
-        if not ok:
-            dbg(f"Piper failed (ok=False) for {wav_path}")
-            return
+    piper_cmd = [PIPER_BIN, "--model", model_path, "--output_file", wav_path]
+    ok = _run_cancellable(
+        piper_cmd,
+        expected_gen=expected_gen,
+        input_bytes=(text_chunk.encode("utf-8") + b"\n"),
+        timeout_sec=PIPER_TIMEOUT_SEC,
+    )
+    if not ok:
+        _cleanup_file(wav_path)
+        return None
 
-        with state_lock:
-            if stop_requested:
-                dbg("speak_chunk: aborted after synthesis (stop_requested=True)")
+    wav_size = os.path.getsize(wav_path) if os.path.isfile(wav_path) else 0
+    if wav_size <= 44:
+        print(f"[WARN] Synthesized WAV is empty or invalid ({wav_size} B): {wav_path}", flush=True)
+        _cleanup_file(wav_path)
+        return None
+
+    return wav_path
+
+
+def synthesis_worker() -> None:
+    print("[INFO] Synthesis worker thread started.", flush=True)
+    while not shutdown_event.is_set():
+        item = text_queue.get()
+        try:
+            if item is None:
+                while True:
+                    try:
+                        ready_audio_queue.put(None, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if shutdown_event.is_set():
+                            break
                 return
 
-        wav_size = os.path.getsize(wav_path) if os.path.isfile(wav_path) else -1
-        dbg(f"File size of {wav_path}: {wav_size} B")
-        if wav_size > 44:
-            dbg(f"Invoking aplay for {wav_path}")
-            _run_cancellable(["aplay", "-q", wav_path], timeout_sec=APLAY_TIMEOUT_SEC)
-        else:
-            print(f"[WARN] WAV file is empty or too small ({wav_size} B): {wav_path}", flush=True)
-    finally:
-        try:
-            if os.path.exists(wav_path):
-                os.remove(wav_path)
-                dbg(f"Removed temporary file: {wav_path}")
-        except OSError as exc:
-            dbg(f"Failed to remove {wav_path}: {exc}")
-
-
-def worker_loop() -> None:
-    print("[INFO] TTS queue worker thread started.", flush=True)
-    while True:
-        chunk = speech_queue.get()
-        try:
+            chunk_text, chunk_model = item
             with state_lock:
-                is_stopped = stop_requested
+                current_gen = generation_id
 
-            dbg(f"worker_loop dequeued chunk (len={len(chunk) if chunk else 0}, is_stopped={is_stopped})")
-            if chunk and not is_stopped:
-                if LOG_TEXT_PREVIEW:
-                    print(f"[SPEAK] Chunk ({len(chunk)} chars): {chunk!r}", flush=True)
-                else:
-                    print(f"[SPEAK] Chunk ({len(chunk)} chars).", flush=True)
-                speak_chunk(chunk)
-        except Exception as exc:
-            print(f"[ERROR] Chunk processing failed: {exc}", flush=True)
+            wav_path = _synthesize_to_wav(chunk_text, chunk_model, current_gen)
+            if not wav_path:
+                continue
+
+            while not shutdown_event.is_set():
+                with state_lock:
+                    if generation_id != current_gen:
+                        _cleanup_file(wav_path)
+                        wav_path = None
+                        break
+                try:
+                    ready_audio_queue.put((wav_path, chunk_text, chunk_model), timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+            if wav_path:
+                with state_lock:
+                    if generation_id != current_gen:
+                        _cleanup_file(wav_path)
         finally:
-            speech_queue.task_done()
-            dbg("worker_loop completed task_done() for chunk")
+            text_queue.task_done()
+
+
+def playback_worker() -> None:
+    print("[INFO] Playback worker thread started.", flush=True)
+    while not shutdown_event.is_set():
+        item = ready_audio_queue.get()
+        try:
+            if item is None:
+                return
+
+            wav_path, _text, _model = item
+            with state_lock:
+                current_gen = generation_id
+
+            try:
+                _run_cancellable(
+                    ["aplay", "-q", wav_path],
+                    expected_gen=current_gen,
+                    timeout_sec=APLAY_TIMEOUT_SEC,
+                )
+            finally:
+                _cleanup_file(wav_path)
+        finally:
+            ready_audio_queue.task_done()
+
+
+def stop_playback() -> None:
+    global generation_id
+
+    with state_lock:
+        generation_id += 1
+        procs_snapshot = list(active_procs)
+
+    while True:
+        try:
+            text_queue.get_nowait()
+            text_queue.task_done()
+        except queue.Empty:
+            break
+
+    while True:
+        try:
+            buffered = ready_audio_queue.get_nowait()
+            if buffered is not None:
+                wav_path, _text, _model = buffered
+                _cleanup_file(wav_path)
+            ready_audio_queue.task_done()
+        except queue.Empty:
+            break
+
+    for proc in procs_snapshot:
+        _terminate_process(proc)
 
 
 class TTSRequestHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
     def log_message(self, format: str, *args) -> None:
-        return
-
-    def _is_authorized(self) -> bool:
-        if not AUTH_TOKEN:
-            return True
-        return self.headers.get("X-TTS-Token", "") == AUTH_TOKEN
+        print(f"[HTTP] {self.address_string()} - {format % args}", flush=True)
 
     def _send_json(self, status_code: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(raw)
 
     def do_POST(self) -> None:
-        if not self._is_authorized():
-            self._send_json(401, {"status": "error", "message": "Unauthorized"})
-            return
+        parsed_url = urlparse(self.path)
+        query_params = parse_qs(parsed_url.query)
+        query_model = query_params.get("model", [None])[0]
 
-        try:
-            content_length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self._send_json(400, {"status": "error", "message": "Invalid Content-Length"})
-            return
+        if parsed_url.path in ("/speak", "/"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
 
-        if content_length < 0:
-            self._send_json(400, {"status": "error", "message": "Negative Content-Length"})
-            return
-
-        if content_length > MAX_BODY_BYTES:
-            self._send_json(413, {"status": "error", "message": "Payload too large"})
-            return
-
-        raw_body = (
-            self.rfile.read(content_length).decode("utf-8", errors="replace")
-            if content_length > 0
-            else ""
-        )
-
-        path = self.path.split("?", 1)[0]
-        dbg(f"Received POST {path} (Content-Length={content_length})")
-
-        if path == "/stop":
-            stop_speaking()
-            self._send_json(200, {"status": "stopped"})
-            return
-
-        if path in ("/", "/speak"):
-            text = ""
-            if raw_body.strip():
-                try:
-                    data = json.loads(raw_body)
-                    if isinstance(data, dict):
-                        raw_val = data.get("text", "")
-                        if not isinstance(raw_val, str):
-                            self._send_json(400, {"status": "error", "message": "Field 'text' must be a string"})
-                            return
-                        text = raw_val
-                    else:
-                        self._send_json(400, {"status": "error", "message": "JSON body must be an object"})
-                        return
-                except json.JSONDecodeError:
-                    self._send_json(400, {"status": "error", "message": "Invalid JSON"})
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    self._send_json(400, {"error": "JSON body must be an object"})
                     return
 
-            cleaned = sanitize_text(text)
-            if not cleaned:
-                self._send_json(400, {"status": "error", "message": "Empty text"})
-                return
+                text = data.get("text", "")
+                if not isinstance(text, str) or not text.strip():
+                    self._send_json(400, {"error": "Missing or empty 'text' field"})
+                    return
 
-            if len(cleaned) > MAX_TEXT_CHARS:
-                self._send_json(
-                    413,
-                    {"status": "error", "message": f"Text exceeds limit of {MAX_TEXT_CHARS} characters"},
+                body_model = data.get("model")
+                explicit_model = query_model or (body_model if isinstance(body_model, str) and body_model.strip() else None)
+                set_as_default = bool(data.get("set_default", False) or explicit_model)
+
+                resolved_model = resolve_model(
+                    requested_model=explicit_model,
+                    set_as_default=set_as_default,
                 )
-                return
+                if not resolved_model:
+                    self._send_json(400, {
+                        "error": "Model not found or no .onnx models available in voices directory",
+                        "voices_dir": str(VOICES_DIR),
+                    })
+                    return
 
-            chunks = split_into_chunks(cleaned)
-            if not chunks:
-                self._send_json(400, {"status": "error", "message": "No valid chunks"})
-                return
-
-            global stop_requested
-            with state_lock:
-                stop_requested = False
+                chunks = split_into_chunks(text.strip())
                 for chunk in chunks:
-                    speech_queue.put(chunk)
-                q_size = speech_queue.qsize()
+                    text_queue.put((chunk, resolved_model))
 
-            print(
-                f"[QUEUE] Added {len(chunks)} chunk(s) (~{MIN_CHUNK_CHARS}–{MAX_CHUNK_CHARS} chars, queue: {q_size}).",
-                flush=True,
-            )
-            self._send_json(
-                200,
-                {"status": "queued", "chunks_added": len(chunks), "queue_size": q_size},
-            )
-            return
+                self._send_json(200, {
+                    "status": "queued",
+                    "chunks": len(chunks),
+                    "model": Path(resolved_model).name,
+                })
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
 
-        self._send_json(404, {"status": "error", "message": "Not found"})
+        elif parsed_url.path == "/stop":
+            stop_playback()
+            self._send_json(200, {"status": "stopped"})
+
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+    def do_GET(self) -> None:
+        parsed_url = urlparse(self.path)
+        if parsed_url.path == "/stop":
+            stop_playback()
+            self._send_json(200, {"status": "stopped"})
+        elif parsed_url.path == "/models":
+            self._send_json(200, get_models_payload())
+        elif parsed_url.path == "/health":
+            current = resolve_model(requested_model=None, set_as_default=False)
+            self._send_json(200, {
+                "status": "ok",
+                "model": current,
+                "buffered_ahead": ready_audio_queue.qsize(),
+                "pending_text": text_queue.qsize(),
+            })
+        else:
+            self._send_json(404, {"error": "Not found"})
 
 
-def validate_runtime_environment() -> None:
-    if HOST not in ("127.0.0.1", "localhost", "::1"):
-        print(f"[WARN] Server is listening on {HOST}. Binding to 127.0.0.1 is recommended.", flush=True)
-    if not os.path.isfile(PIPER_BIN) or not os.access(PIPER_BIN, os.X_OK):
-        raise FileNotFoundError(f"Missing executable Piper binary: {PIPER_BIN}")
-    if not os.path.isfile(MODEL_PATH):
-        raise FileNotFoundError(f"Missing ONNX model file: {MODEL_PATH}")
-    dbg(f"Validation OK: PIPER_BIN={PIPER_BIN}, MODEL_PATH={MODEL_PATH}, TEMP_DIR={TEMP_DIR}")
+def run_server(host: str = HOST, port: int = PORT) -> None:
+    synth_thread = threading.Thread(target=synthesis_worker, daemon=True)
+    play_thread = threading.Thread(target=playback_worker, daemon=True)
+    synth_thread.start()
+    play_thread.start()
 
-
-def main() -> None:
-    validate_runtime_environment()
-    cleanup_temp_wavs()
-
-    worker = threading.Thread(target=worker_loop, daemon=True)
-    worker.start()
-
-    server = ThreadingHTTPServer((HOST, PORT), TTSRequestHandler)
-    server.daemon_threads = True
-    print(f"[INFO] Piper TTS v0.0.1 listening on http://{HOST}:{PORT}", flush=True)
+    httpd = HTTPServer((host, port), TTSRequestHandler)
+    print(f"[INFO] Piper TTS server listening on http://{host}:{port} (voices: {VOICES_DIR})", flush=True)
 
     try:
-        server.serve_forever()
+        httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[INFO] Shutting down server...", flush=True)
     finally:
-        stop_speaking()
-        server.server_close()
+        shutdown_event.set()
+        stop_playback()
+        httpd.server_close()
 
 
 if __name__ == "__main__":
-    main()
+    run_server()
